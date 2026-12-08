@@ -4,7 +4,7 @@ package freechips.rocketchip.amba.axi4
 
 import chisel3._
 import chisel3.util.{Cat, isPow2, log2Ceil, ReadyValidIO,
-  log2Up, OHToUInt, Queue, QueueIO, UIntToOH}
+  log2Up, Mux1H, OHToUInt, Queue, QueueIO, UIntToOH, addAttribute}
 import org.chipsalliance.cde.config.Parameters
 import freechips.rocketchip.diplomacy._
 import freechips.rocketchip.util.leftOR
@@ -19,7 +19,11 @@ import freechips.rocketchip.util.leftOR
   *   has been provisioned to support.
   * @param buffer is the internal buffering to provide in the case where no deinterleaving is required.
   */
-class AXI4Deinterleaver(maxReadBytes: Int, buffer: BufferParams = BufferParams.default)(implicit p: Parameters) extends LazyModule
+class AXI4Deinterleaver(
+  maxReadBytes: Int,
+  buffer: BufferParams = BufferParams.default,
+  fpgaFanoutLimit: Boolean = false
+)(implicit p: Parameters) extends LazyModule
 {
   require (maxReadBytes >= 1, s"AXI4Deinterleaver: maxReadBytes must be at least 1, not $maxReadBytes")
   require (isPow2(maxReadBytes), s"AXI4Deinterleaver: maxReadBytes must be a power of two, not $maxReadBytes")
@@ -82,6 +86,7 @@ class AXI4Deinterleaver(maxReadBytes: Int, buffer: BufferParams = BufferParams.d
         // Which ID is being enqueued and dequeued?
         val locked = RegInit(false.B)
         val deq_id = Reg(UInt(log2Up(endId).W))
+        if (fpgaFanoutLimit) addAttribute(deq_id, "max_fanout = 4000")
         val enq_id = out.r.bits.id
         val deq_OH = UIntToOH(deq_id, endId)
         val enq_OH = UIntToOH(enq_id, endId)
@@ -112,9 +117,10 @@ class AXI4Deinterleaver(maxReadBytes: Int, buffer: BufferParams = BufferParams.d
 
         // Transmit the selected burst to inner
         in.r.valid := locked
-        val deq_bits = VecInit(qs.map(_.deq.bits))
-        in.r.bits  := deq_bits(deq_id)
         val deq_OH_bools = deq_OH.asBools
+        // Share the queue decode between payload selection and dequeue control.
+        in.r.bits := (if (fpgaFanoutLimit) Mux1H(deq_OH_bools, qs.map(_.deq.bits))
+                      else VecInit(qs.map(_.deq.bits))(deq_id))
         require(deq_OH_bools.size == qs.size, s"deq_OH.size != qs.size (${deq_OH_bools.size} vs ${qs.size})")
         (deq_OH_bools zip qs) foreach { case (s, q) =>
           q.deq.ready := s && in.r.fire
@@ -136,9 +142,13 @@ class AXI4Deinterleaver(maxReadBytes: Int, buffer: BufferParams = BufferParams.d
 
 object AXI4Deinterleaver
 {
-  def apply(maxReadBytes: Int, buffer: BufferParams = BufferParams.default)(implicit p: Parameters): AXI4Node =
+  def apply(
+    maxReadBytes: Int,
+    buffer: BufferParams = BufferParams.default,
+    fpgaFanoutLimit: Boolean = false
+  )(implicit p: Parameters): AXI4Node =
   {
-    val axi4deint = LazyModule(new AXI4Deinterleaver(maxReadBytes, buffer))
+    val axi4deint = LazyModule(new AXI4Deinterleaver(maxReadBytes, buffer, fpgaFanoutLimit))
     axi4deint.node
   }
 }
